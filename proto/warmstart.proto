@@ -1,0 +1,148 @@
+// WHAT: The one wire contract shared by every language in this system (Go: gateway,
+//   agent, loadgen; Java: store node, control plane, smart client). Nothing crosses the
+//   Go/Java boundary except through messages and services defined here.
+// WHY: introduced in M0 as an API-first contract. The Store/Admin services below are not
+//   wired into any server or client yet -- that implementation starts in M2 (WAL/Get/Put)
+//   and grows through M7 (sharding) and M9 (Raft). Defining the full shape now means every
+//   later milestone is additive to this file, not a redesign of it.
+// CONCEPT: schema-first service definition (protobuf + gRPC), so client and server code in
+//   two different languages are generated from a single source of truth instead of hand-kept
+//   in sync. See docs/SPEC.md section 5.3 for the API this mirrors.
+syntax = "proto3";
+
+package warmstart;
+
+option go_package = "warmstart/proto;warmstartpb";
+option java_package = "dev.warmstart.proto";
+option java_multiple_files = true;
+
+// --- Consistency levels for reads (docs/SPEC.md 5.3) --------------------------------------
+
+enum Consistency {
+  CONSISTENCY_UNSPECIFIED = 0;
+  ONE = 1;      // any replica that has it; fastest, may be stale
+  QUORUM = 2;   // majority of replicas agree
+  PRIMARY = 3;  // read-your-writes: must go to the shard's current primary
+}
+
+// --- Store service: the per-node key-value API (M2+) --------------------------------------
+//
+// INVARIANT (checked starting M4): for snapshot records, SnapshotMeta is always written
+// after every SnapshotChunk it points to. A reader that can Get() the meta record may trust
+// every chunk it references exists and is intact; see docs/DESIGN.md decision D2.
+
+service Store {
+  rpc Put(PutRequest) returns (PutResponse);
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+
+  // Chunked transfer for large blobs (snapshot chunks, docs/SPEC.md 5.2).
+  rpc PutStream(stream PutStreamChunk) returns (PutStreamSummary);
+  rpc GetStream(GetStreamRequest) returns (stream GetStreamChunk);
+
+  rpc Stat(StatRequest) returns (StatResponse);
+}
+
+// --- Admin service: node/control operations (M2+ Flush/Compact, M9 adds control-plane RPCs) -
+
+service Admin {
+  rpc Compact(CompactRequest) returns (CompactResponse);
+  rpc Scrub(ScrubRequest) returns (ScrubResponse);
+  rpc Flush(FlushRequest) returns (FlushResponse);
+}
+
+message PutRequest {
+  bytes key = 1;
+  bytes value = 2;
+  optional uint64 expected_version = 3; // compare-and-set; unset = unconditional put
+}
+message PutResponse {
+  uint64 version = 1;
+}
+
+message GetRequest {
+  bytes key = 1;
+  Consistency consistency = 2;
+}
+message GetResponse {
+  bytes value = 1;
+  uint64 version = 2;
+  bool found = 3;
+}
+
+message DeleteRequest {
+  bytes key = 1;
+}
+message DeleteResponse {
+  bool existed = 1;
+}
+
+message ScanRequest {
+  bytes prefix = 1;
+  uint32 limit = 2;
+  bytes cursor = 3; // empty = start from the beginning of the prefix range
+}
+message ScanResponse {
+  repeated KeyValue items = 1;
+  bytes next_cursor = 2; // empty = no more results
+}
+message KeyValue {
+  bytes key = 1;
+  bytes value = 2;
+  uint64 version = 3;
+}
+
+message PutStreamChunk {
+  bytes key = 1;         // same key repeated on every chunk of one logical blob
+  uint32 index = 2;
+  bytes bytes = 3;
+  fixed32 crc32c = 4;
+  bool last = 5;
+}
+message PutStreamSummary {
+  uint32 chunk_count = 1;
+  uint64 total_bytes = 2;
+}
+
+message GetStreamRequest {
+  bytes key = 1;
+  Consistency consistency = 2;
+}
+message GetStreamChunk {
+  uint32 index = 1;
+  bytes bytes = 2;
+  fixed32 crc32c = 3;
+  bool last = 4;
+}
+
+message StatRequest {}
+message StatResponse {
+  uint64 key_count = 1;
+  uint64 bytes_on_disk = 2;
+  uint64 memtable_bytes = 3;
+}
+
+message CompactRequest {}
+message CompactResponse { bool started = 1; }
+message ScrubRequest {}
+message ScrubResponse { bool started = 1; }
+message FlushRequest {}
+message FlushResponse { bool started = 1; }
+
+// --- Event schema (docs/SPEC.md 5.5) -------------------------------------------------------
+//
+// NOTE: at M0, events travel as plain JSON over SSE (see gateway/agent internal/events), not
+// as this protobuf message -- every component's HTTP /events endpoint already speaks JSON and
+// SSE has no protobuf framing convention worth adopting here. This message exists so the
+// *shape* of an event is defined in one contract file even though the M0 transport is JSON;
+// if a later milestone adds a binary event transport (e.g. a persistent event log), it
+// deserializes into this same shape instead of a newly invented one.
+message Event {
+  string ts = 1;             // RFC3339
+  string component = 2;      // e.g. "gateway", "store-node-2"
+  string kind = 3;           // e.g. "wal.append", "cache.hit", "heartbeat"
+  string trace_id = 4;       // empty for events with no associated request
+  optional uint32 shard = 5;
+  string data_json = 6;      // kind-specific payload, kept as opaque JSON (see docs/SPEC.md 5.5)
+}
